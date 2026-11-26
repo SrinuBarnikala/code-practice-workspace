@@ -1,0 +1,10 @@
+[project]
+name = "coding-tracker"
+version = "0.1.0"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "jedi>=0.20.1",
+    "streamlit>=1.67.0",
+    "streamlit-monaco>=0.1.3",
+]

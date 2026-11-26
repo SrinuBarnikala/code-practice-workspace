@@ -1,0 +1,373 @@
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+from database.db import db_session
+
+STATE_LAST_QUESTION_ID = "last_question_id"
+STATE_LAST_CELL_ID = "last_cell_id"
+
+
+def _row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    return dict(row) if row is not None else None
+
+
+# ---------------------------------------------------------------------------
+# Question Groups
+# ---------------------------------------------------------------------------
+
+
+def list_groups(db_path: Path | str | None = None) -> list[dict[str, Any]]:
+    with db_session(db_path) as conn:
+        rows = conn.execute(
+            "SELECT id, title, created_at, updated_at FROM question_groups ORDER BY id ASC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def create_group(title: str, db_path: Path | str | None = None) -> int:
+    clean_title = title.strip()
+    if not clean_title:
+        raise ValueError("Group title cannot be empty.")
+
+    with db_session(db_path) as conn:
+        try:
+            cursor = conn.execute(
+                "INSERT INTO question_groups (title) VALUES (?)",
+                (clean_title,),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise ValueError(f"A group named '{clean_title}' already exists.") from exc
+        return int(cursor.lastrowid)
+
+
+def rename_group(group_id: int, new_title: str, db_path: Path | str | None = None) -> None:
+    clean_title = new_title.strip()
+    if not clean_title:
+        raise ValueError("Group title cannot be empty.")
+
+    with db_session(db_path) as conn:
+        try:
+            conn.execute(
+                "UPDATE question_groups SET title = ?, updated_at = datetime('now') WHERE id = ?",
+                (clean_title, group_id),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise ValueError(f"A group named '{clean_title}' already exists.") from exc
+
+
+def delete_group(group_id: int, db_path: Path | str | None = None) -> None:
+    with db_session(db_path) as conn:
+        conn.execute("DELETE FROM question_groups WHERE id = ?", (group_id,))
+        _cleanup_stale_app_state(conn)
+
+
+# ---------------------------------------------------------------------------
+# Questions
+# ---------------------------------------------------------------------------
+
+
+def list_questions(
+    group_id: int | None = None,
+    db_path: Path | str | None = None,
+) -> list[dict[str, Any]]:
+    with db_session(db_path) as conn:
+        if group_id is None:
+            rows = conn.execute(
+                """
+                SELECT id, group_id, title, description, created_at, updated_at
+                FROM questions
+                ORDER BY id ASC
+                """
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT id, group_id, title, description, created_at, updated_at
+                FROM questions
+                WHERE group_id = ?
+                ORDER BY id ASC
+                """,
+                (group_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_question(question_id: int, db_path: Path | str | None = None) -> dict[str, Any] | None:
+    with db_session(db_path) as conn:
+        row = conn.execute(
+            """
+            SELECT q.id, q.group_id, q.title, q.description, q.created_at, q.updated_at,
+                   g.title AS group_title
+            FROM questions q
+            JOIN question_groups g ON g.id = q.group_id
+            WHERE q.id = ?
+            """,
+            (question_id,),
+        ).fetchone()
+        return _row_to_dict(row)
+
+
+def create_question(
+    group_id: int,
+    title: str,
+    description: str = "",
+    db_path: Path | str | None = None,
+) -> int:
+    clean_title = title.strip()
+    if not clean_title:
+        raise ValueError("Question title cannot be empty.")
+
+    with db_session(db_path) as conn:
+        cursor = conn.execute(
+            "INSERT INTO questions (group_id, title, description) VALUES (?, ?, ?)",
+            (group_id, clean_title, description.strip()),
+        )
+        question_id = int(cursor.lastrowid)
+
+        # Create an initial default code cell so the user can start coding immediately.
+        cell_cursor = conn.execute(
+            """
+            INSERT INTO code_cells (question_id, title, code, position)
+            VALUES (?, ?, ?, ?)
+            """,
+            (question_id, "Cell 1", "", 1),
+        )
+        cell_id = int(cell_cursor.lastrowid)
+
+        _set_app_state_in_conn(conn, STATE_LAST_QUESTION_ID, str(question_id))
+        _set_app_state_in_conn(conn, STATE_LAST_CELL_ID, str(cell_id))
+        return question_id
+
+
+def update_question(
+    question_id: int,
+    title: str,
+    description: str,
+    group_id: int | None = None,
+    db_path: Path | str | None = None,
+) -> None:
+    clean_title = title.strip()
+    if not clean_title:
+        raise ValueError("Question title cannot be empty.")
+
+    with db_session(db_path) as conn:
+        if group_id is not None:
+            conn.execute(
+                """
+                UPDATE questions
+                SET group_id = ?, title = ?, description = ?, updated_at = datetime('now')
+                WHERE id = ?
+                """,
+                (group_id, clean_title, description.strip(), question_id),
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE questions
+                SET title = ?, description = ?, updated_at = datetime('now')
+                WHERE id = ?
+                """,
+                (clean_title, description.strip(), question_id),
+            )
+
+
+def delete_question(question_id: int, db_path: Path | str | None = None) -> None:
+    with db_session(db_path) as conn:
+        conn.execute("DELETE FROM questions WHERE id = ?", (question_id,))
+        _cleanup_stale_app_state(conn)
+
+
+# ---------------------------------------------------------------------------
+# Code Cells
+# ---------------------------------------------------------------------------
+
+
+def list_cells(question_id: int, db_path: Path | str | None = None) -> list[dict[str, Any]]:
+    with db_session(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT id, question_id, title, code, stdout, stderr, exit_code,
+                   execution_time_ms, position, created_at, updated_at, last_run_at
+            FROM code_cells
+            WHERE question_id = ?
+            ORDER BY position ASC, id ASC
+            """,
+            (question_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def create_cell(
+    question_id: int,
+    title: str | None = None,
+    code: str = "",
+    db_path: Path | str | None = None,
+) -> int:
+    with db_session(db_path) as conn:
+        row = conn.execute(
+            "SELECT COALESCE(MAX(position), 0) AS max_pos, COUNT(*) AS cnt FROM code_cells WHERE question_id = ?",
+            (question_id,),
+        ).fetchone()
+        next_pos = int(row["max_pos"]) + 1
+        cell_title = (title or "").strip() or f"Cell {int(row['cnt']) + 1}"
+
+        cursor = conn.execute(
+            """
+            INSERT INTO code_cells (question_id, title, code, position)
+            VALUES (?, ?, ?, ?)
+            """,
+            (question_id, cell_title, code, next_pos),
+        )
+        cell_id = int(cursor.lastrowid)
+        _set_app_state_in_conn(conn, STATE_LAST_CELL_ID, str(cell_id))
+        return cell_id
+
+
+def update_cell_code(
+    cell_id: int,
+    code: str,
+    db_path: Path | str | None = None,
+) -> None:
+    with db_session(db_path) as conn:
+        conn.execute(
+            """
+            UPDATE code_cells
+            SET code = ?, updated_at = datetime('now')
+            WHERE id = ?
+            """,
+            (code, cell_id),
+        )
+
+
+def update_cell_title(
+    cell_id: int,
+    title: str,
+    db_path: Path | str | None = None,
+) -> None:
+    clean_title = title.strip()
+    if not clean_title:
+        return
+    with db_session(db_path) as conn:
+        conn.execute(
+            """
+            UPDATE code_cells
+            SET title = ?, updated_at = datetime('now')
+            WHERE id = ?
+            """,
+            (clean_title, cell_id),
+        )
+
+
+def save_cell_execution(
+    cell_id: int,
+    stdout: str,
+    stderr: str,
+    exit_code: int,
+    execution_time_ms: int,
+    db_path: Path | str | None = None,
+) -> None:
+    with db_session(db_path) as conn:
+        conn.execute(
+            """
+            UPDATE code_cells
+            SET stdout = ?,
+                stderr = ?,
+                exit_code = ?,
+                execution_time_ms = ?,
+                last_run_at = datetime('now'),
+                updated_at = datetime('now')
+            WHERE id = ?
+            """,
+            (stdout, stderr, exit_code, execution_time_ms, cell_id),
+        )
+
+
+def delete_cell(cell_id: int, db_path: Path | str | None = None) -> None:
+    with db_session(db_path) as conn:
+        conn.execute("DELETE FROM code_cells WHERE id = ?", (cell_id,))
+        _cleanup_stale_app_state(conn)
+
+
+# ---------------------------------------------------------------------------
+# App State (Last Opened Question & Last Selected Cell)
+# ---------------------------------------------------------------------------
+
+
+def _set_app_state_in_conn(conn: sqlite3.Connection, key: str, value: str | None) -> None:
+    if value is None:
+        conn.execute("DELETE FROM app_state WHERE key = ?", (key,))
+    else:
+        conn.execute(
+            """
+            INSERT INTO app_state (key, value)
+            VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """,
+            (key, value),
+        )
+
+
+def _get_app_state_in_conn(conn: sqlite3.Connection, key: str) -> str | None:
+    row = conn.execute("SELECT value FROM app_state WHERE key = ?", (key,)).fetchone()
+    return str(row["value"]) if row is not None and row["value"] is not None else None
+
+
+def _cleanup_stale_app_state(conn: sqlite3.Connection) -> None:
+    last_q = _get_app_state_in_conn(conn, STATE_LAST_QUESTION_ID)
+    if last_q is not None:
+        exists = conn.execute("SELECT 1 FROM questions WHERE id = ?", (int(last_q),)).fetchone()
+        if exists is None:
+            _set_app_state_in_conn(conn, STATE_LAST_QUESTION_ID, None)
+
+    last_c = _get_app_state_in_conn(conn, STATE_LAST_CELL_ID)
+    if last_c is not None:
+        exists = conn.execute("SELECT 1 FROM code_cells WHERE id = ?", (int(last_c),)).fetchone()
+        if exists is None:
+            _set_app_state_in_conn(conn, STATE_LAST_CELL_ID, None)
+
+
+def set_last_question_id(question_id: int | None, db_path: Path | str | None = None) -> None:
+    with db_session(db_path) as conn:
+        _set_app_state_in_conn(
+            conn,
+            STATE_LAST_QUESTION_ID,
+            str(question_id) if question_id is not None else None,
+        )
+
+
+def get_last_question_id(db_path: Path | str | None = None) -> int | None:
+    with db_session(db_path) as conn:
+        raw = _get_app_state_in_conn(conn, STATE_LAST_QUESTION_ID)
+        if raw is None:
+            return None
+        try:
+            question_id = int(raw)
+        except ValueError:
+            return None
+        exists = conn.execute("SELECT 1 FROM questions WHERE id = ?", (question_id,)).fetchone()
+        return question_id if exists is not None else None
+
+
+def set_last_cell_id(cell_id: int | None, db_path: Path | str | None = None) -> None:
+    with db_session(db_path) as conn:
+        _set_app_state_in_conn(
+            conn,
+            STATE_LAST_CELL_ID,
+            str(cell_id) if cell_id is not None else None,
+        )
+
+
+def get_last_cell_id(db_path: Path | str | None = None) -> int | None:
+    with db_session(db_path) as conn:
+        raw = _get_app_state_in_conn(conn, STATE_LAST_CELL_ID)
+        if raw is None:
+            return None
+        try:
+            cell_id = int(raw)
+        except ValueError:
+            return None
+        exists = conn.execute("SELECT 1 FROM code_cells WHERE id = ?", (cell_id,)).fetchone()
+        return cell_id if exists is not None else None

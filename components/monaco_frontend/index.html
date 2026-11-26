@@ -1,0 +1,638 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      overflow: hidden;
+      background: transparent;
+    }
+    #editor-container {
+      width: 100%;
+      border-radius: 6px;
+      overflow: visible;
+      background: #1e1e1e;
+    }
+    #editor-container .monaco-editor,
+    #editor-container .monaco-editor .overflow-guard {
+      border-radius: 6px;
+    }
+  </style>
+</head>
+<body>
+  <div id="editor-container"></div>
+
+  <script src="https://cdn.jsdelivr.net/npm/monaco-editor@0.52.2/min/vs/loader.js"></script>
+  <script>
+    (function () {
+      let editor = null;
+      let monacoLoaded = false;
+      let pendingArgs = null;
+      let lastFrameHeight = null;
+      let lastLayoutWidth = null;
+      let lastLayoutHeight = null;
+      let baseEditorHeight = 52;
+      let lastNeedsScroll = false;
+      let lastSentValue = null;
+      let debounceTimer = null;
+      let currentMinHeight = 52;
+      let currentMaxHeight = 420;
+      let suggestFrameHeight = 0;
+      let suggestCollapseTimer = null;
+      let pendingPopupRequests = 0;
+      let popupGraceUntil = 0;
+      let completionUrl = "";
+      let completionToken = "";
+      let completionProviderRegistered = false;
+
+      const SUGGEST_DROPDOWN_BUFFER = 280;
+      const MIN_POPUP_EDITOR_HEIGHT = 300;
+
+      function getEndpointUrl(suffix) {
+        if (!completionUrl) return "";
+        return completionUrl.replace(/\/complete$/, suffix);
+      }
+
+      function hasVisiblePopup() {
+        return Boolean(
+          document.querySelector(".suggest-widget.visible") ||
+          document.querySelector(".parameter-hints-widget.visible") ||
+          document.querySelector(".monaco-hover:not(.hidden)")
+        );
+      }
+
+      function applyEditorLayout(forceLayout) {
+        if (!editor) return;
+        const container = document.getElementById("editor-container");
+        const width = container.clientWidth;
+        const effectiveHeight = Math.max(baseEditorHeight, suggestFrameHeight);
+
+        if (forceLayout || effectiveHeight !== lastLayoutHeight || width !== lastLayoutWidth) {
+          lastLayoutHeight = effectiveHeight;
+          lastLayoutWidth = width;
+          container.style.height = effectiveHeight + "px";
+          editor.layout({
+            width: width,
+            height: effectiveHeight,
+          });
+        }
+
+        setFrameHeight(effectiveHeight);
+      }
+
+      function expandFrameForSuggest(position) {
+        if (!editor) return false;
+        popupGraceUntil = Date.now() + 500;
+        clearTimeout(suggestCollapseTimer);
+        if (baseEditorHeight >= MIN_POPUP_EDITOR_HEIGHT) {
+          return false;
+        }
+        const pos = position || editor.getPosition();
+        const cursorBottom = pos
+          ? Math.max(0, editor.getTopForLineNumber(pos.lineNumber) + 26 - editor.getScrollTop())
+          : baseEditorHeight;
+        const needed = Math.ceil(
+          Math.max(MIN_POPUP_EDITOR_HEIGHT, baseEditorHeight, cursorBottom + SUGGEST_DROPDOWN_BUFFER)
+        );
+        if (needed > suggestFrameHeight) {
+          suggestFrameHeight = needed;
+          applyEditorLayout(true);
+          return true;
+        }
+        return false;
+      }
+
+      function scheduleSuggestCollapseCheck() {
+        clearTimeout(suggestCollapseTimer);
+        const remainingGrace = Math.max(0, popupGraceUntil - Date.now());
+        const delay = Math.max(160, remainingGrace + 60);
+        suggestCollapseTimer = setTimeout(function () {
+          if (pendingPopupRequests > 0 || Date.now() < popupGraceUntil) {
+            scheduleSuggestCollapseCheck();
+            return;
+          }
+          if (!hasVisiblePopup() && suggestFrameHeight > 0) {
+            suggestFrameHeight = 0;
+            applyEditorLayout(true);
+          }
+        }, delay);
+      }
+
+      function waitForViewportExpansion(targetHeight) {
+        return new Promise(function (resolve) {
+          if (!targetHeight || window.innerHeight >= targetHeight - 20) {
+            resolve();
+            return;
+          }
+          let done = false;
+          function finish() {
+            if (done) return;
+            done = true;
+            window.removeEventListener("resize", onResize);
+            requestAnimationFrame(function () {
+              applyEditorLayout(true);
+              resolve();
+            });
+          }
+          function onResize() {
+            if (window.innerHeight >= targetHeight - 20) {
+              finish();
+            }
+          }
+          window.addEventListener("resize", onResize);
+          setTimeout(finish, 300);
+        });
+      }
+
+      function ensureSuggestWidgetSize() {
+        if (!editor) return;
+        requestAnimationFrame(function () {
+          try {
+            const listEl = document.querySelector(".suggest-widget.visible .monaco-list");
+            if (!listEl || listEl.clientHeight >= 120) return;
+            const ctrl = editor.getContribution("editor.contrib.suggestController");
+            const widget = ctrl && ctrl.widget && ctrl.widget.value;
+            if (!widget) return;
+            if (widget._persistedSize && typeof widget._persistedSize.reset === "function") {
+              widget._persistedSize.reset();
+            }
+            if (typeof widget._layout === "function") {
+              widget._layout({ width: 430, height: 240 });
+            } else if (typeof widget.layout === "function") {
+              widget.layout({ width: 430, height: 240 });
+            }
+          } catch (_err) {
+            // Ignore internal API differences across Monaco versions.
+          }
+        });
+      }
+
+      function isCursorInsideCallParens(model, position) {
+        const linePrefix = model.getValueInRange({
+          startLineNumber: position.lineNumber,
+          startColumn: 1,
+          endLineNumber: position.lineNumber,
+          endColumn: position.column,
+        });
+        let depth = 0;
+        for (let i = linePrefix.length - 1; i >= 0; i--) {
+          const ch = linePrefix[i];
+          if (ch === ")") depth++;
+          else if (ch === "(") {
+            if (depth === 0) return true;
+            depth--;
+          }
+        }
+        return false;
+      }
+
+      function mapCompletionKind(kind) {
+        const kinds = monaco.languages.CompletionItemKind;
+        switch (kind) {
+          case "function":
+            return kinds.Function;
+          case "method":
+            return kinds.Method;
+          case "class":
+            return kinds.Class;
+          case "module":
+            return kinds.Module;
+          case "property":
+            return kinds.Property;
+          case "keyword":
+            return kinds.Keyword;
+          case "param":
+          case "statement":
+          case "instance":
+            return kinds.Variable;
+          case "path":
+            return kinds.File;
+          default:
+            return kinds.Text;
+        }
+      }
+
+      function registerPythonCompletionProvider() {
+        if (completionProviderRegistered) return;
+        completionProviderRegistered = true;
+
+        monaco.languages.registerCompletionItemProvider("python", {
+          triggerCharacters: ["."],
+          provideCompletionItems: async function (model, position, _context, token) {
+            if (!completionUrl || !completionToken || token.isCancellationRequested) {
+              return { suggestions: [] };
+            }
+
+            // Expand editor layout synchronously BEFORE Monaco lays out the suggest widget,
+            // and guard against premature collapse while Jedi is responding.
+            pendingPopupRequests++;
+            expandFrameForSuggest(position);
+
+            const controller = new AbortController();
+            const cancelDisposable = token.onCancellationRequested(function () {
+              controller.abort();
+            });
+
+            try {
+              const response = await fetch(completionUrl, {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/json",
+                  "X-Completion-Token": completionToken,
+                },
+                body: JSON.stringify({
+                  code: model.getValue(),
+                  line: position.lineNumber,
+                  column: position.column - 1,
+                }),
+                signal: controller.signal,
+              });
+
+              if (!response.ok || token.isCancellationRequested) {
+                return { suggestions: [] };
+              }
+
+              const data = await response.json();
+              if (token.isCancellationRequested || !Array.isArray(data.items)) {
+                return { suggestions: [] };
+              }
+
+              const word = model.getWordUntilPosition(position);
+              const range = {
+                startLineNumber: position.lineNumber,
+                endLineNumber: position.lineNumber,
+                startColumn: word.startColumn,
+                endColumn: word.endColumn,
+              };
+
+              const suggestions = data.items.map(function (item) {
+                const suggestion = {
+                  label: item.label,
+                  kind: mapCompletionKind(item.kind),
+                  insertText: item.insertText || item.label,
+                  detail: item.detail || "",
+                  sortText: item.sortText || item.label,
+                  range: range,
+                };
+                if (item.documentation) {
+                  suggestion.documentation = item.documentation;
+                }
+                return suggestion;
+              });
+
+              if (suggestions.length > 0 && !token.isCancellationRequested) {
+                expandFrameForSuggest(position);
+                await waitForViewportExpansion(suggestFrameHeight);
+              }
+
+              return { suggestions: suggestions };
+            } catch (_err) {
+              return { suggestions: [] };
+            } finally {
+              pendingPopupRequests = Math.max(0, pendingPopupRequests - 1);
+              cancelDisposable.dispose();
+              scheduleSuggestCollapseCheck();
+            }
+          },
+        });
+
+        monaco.languages.registerSignatureHelpProvider("python", {
+          signatureHelpTriggerCharacters: ["(", ","],
+          signatureHelpRetriggerCharacters: [","],
+          provideSignatureHelp: async function (model, position, token) {
+            const sigUrl = getEndpointUrl("/signature");
+            if (!sigUrl || !completionToken || token.isCancellationRequested) {
+              return null;
+            }
+
+            pendingPopupRequests++;
+            expandFrameForSuggest(position);
+
+            const controller = new AbortController();
+            const cancelDisposable = token.onCancellationRequested(function () {
+              controller.abort();
+            });
+
+            try {
+              const response = await fetch(sigUrl, {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/json",
+                  "X-Completion-Token": completionToken,
+                },
+                body: JSON.stringify({
+                  code: model.getValue(),
+                  line: position.lineNumber,
+                  column: position.column - 1,
+                }),
+                signal: controller.signal,
+              });
+
+              if (!response.ok || token.isCancellationRequested) {
+                return null;
+              }
+
+              const data = await response.json();
+              if (
+                token.isCancellationRequested ||
+                !Array.isArray(data.signatures) ||
+                data.signatures.length === 0
+              ) {
+                return null;
+              }
+
+              expandFrameForSuggest(position);
+              return {
+                value: {
+                  signatures: data.signatures.map(function (sig) {
+                    return {
+                      label: sig.label,
+                      documentation: sig.documentation || undefined,
+                      parameters: (sig.parameters || []).map(function (p) {
+                        return { label: p.label };
+                      }),
+                      activeParameter: sig.activeParameter || 0,
+                    };
+                  }),
+                  activeSignature: data.activeSignature || 0,
+                  activeParameter: data.activeParameter || 0,
+                },
+                dispose: function () {},
+              };
+            } catch (_err) {
+              return null;
+            } finally {
+              pendingPopupRequests = Math.max(0, pendingPopupRequests - 1);
+              cancelDisposable.dispose();
+              scheduleSuggestCollapseCheck();
+            }
+          },
+        });
+
+        monaco.languages.registerHoverProvider("python", {
+          provideHover: async function (model, position, token) {
+            const hoverUrl = getEndpointUrl("/hover");
+            if (!hoverUrl || !completionToken || token.isCancellationRequested) {
+              return null;
+            }
+
+            const controller = new AbortController();
+            const cancelDisposable = token.onCancellationRequested(function () {
+              controller.abort();
+            });
+
+            try {
+              const response = await fetch(hoverUrl, {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/json",
+                  "X-Completion-Token": completionToken,
+                },
+                body: JSON.stringify({
+                  code: model.getValue(),
+                  line: position.lineNumber,
+                  column: position.column - 1,
+                }),
+                signal: controller.signal,
+              });
+
+              if (!response.ok || token.isCancellationRequested) {
+                return null;
+              }
+
+              const data = await response.json();
+              if (token.isCancellationRequested || !data.contents) {
+                return null;
+              }
+
+              expandFrameForSuggest(position);
+              return {
+                contents: [{ value: data.contents }],
+              };
+            } catch (_err) {
+              return null;
+            } finally {
+              cancelDisposable.dispose();
+            }
+          },
+        });
+      }
+
+      function sendToStreamlit(type, data) {
+        window.parent.postMessage(
+          Object.assign({ isStreamlitMessage: true, type: type }, data),
+          "*"
+        );
+      }
+
+      function setFrameHeight(height) {
+        const rounded = Math.ceil(height);
+        if (rounded !== lastFrameHeight) {
+          lastFrameHeight = rounded;
+          sendToStreamlit("streamlit:setFrameHeight", { height: rounded });
+        }
+      }
+
+      function sendValue(val) {
+        if (val !== lastSentValue) {
+          lastSentValue = val;
+          sendToStreamlit("streamlit:setComponentValue", {
+            value: val,
+            dataType: "json",
+          });
+        }
+      }
+
+      function updateEditorHeight() {
+        if (!editor) return;
+        const contentHeight = editor.getContentHeight();
+        const needsScroll = contentHeight > currentMaxHeight;
+        baseEditorHeight = Math.ceil(
+          Math.max(currentMinHeight, Math.min(contentHeight, currentMaxHeight))
+        );
+
+        if (needsScroll !== lastNeedsScroll) {
+          lastNeedsScroll = needsScroll;
+          editor.updateOptions({
+            scrollbar: {
+              vertical: needsScroll ? "auto" : "hidden",
+              horizontal: "auto",
+              alwaysConsumeMouseWheel: needsScroll,
+              verticalScrollbarSize: 8,
+              horizontalScrollbarSize: 8,
+            },
+          });
+        }
+
+        applyEditorLayout(false);
+
+        if (!needsScroll) {
+          editor.setScrollTop(0);
+        }
+      }
+
+      function applyRender(args) {
+        currentMinHeight = Number(args.minHeight) || 52;
+        currentMaxHeight = Number(args.maxHeight) || 420;
+        if (typeof args.completionUrl === "string" && args.completionUrl) {
+          completionUrl = args.completionUrl;
+        }
+        if (typeof args.completionToken === "string" && args.completionToken) {
+          completionToken = args.completionToken;
+        }
+
+        if (!monacoLoaded) {
+          pendingArgs = args;
+          return;
+        }
+
+        registerPythonCompletionProvider();
+
+        if (!editor) {
+          const container = document.getElementById("editor-container");
+          const initialValue = typeof args.value === "string" ? args.value : "";
+          lastSentValue = initialValue;
+
+          editor = monaco.editor.create(container, {
+            value: initialValue,
+            language: args.language || "python",
+            theme: args.theme || "vs-dark",
+            automaticLayout: false,
+            fixedOverflowWidgets: false,
+            wordBasedSuggestions: "off",
+            lineNumbers: "on",
+            minimap: { enabled: false },
+            scrollBeyondLastLine: false,
+            overviewRulerLanes: 0,
+            hideCursorInOverviewRuler: true,
+            renderLineHighlight: "line",
+            fontSize: 14,
+            lineHeight: 21,
+            padding: { top: 8, bottom: 8 },
+            tabSize: 4,
+            insertSpaces: true,
+            wordWrap: "off",
+            quickSuggestions: {
+              other: true,
+              comments: false,
+              strings: false,
+            },
+            suggestOnTriggerCharacters: true,
+            parameterHints: {
+              enabled: true,
+              cycle: true,
+            },
+            suggest: {
+              showStatusBar: true,
+              preview: true,
+            },
+            scrollbar: {
+              vertical: "hidden",
+              horizontal: "auto",
+              alwaysConsumeMouseWheel: false,
+              verticalScrollbarSize: 8,
+              horizontalScrollbarSize: 8,
+            },
+          });
+
+          editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Space, function () {
+            const pos = editor.getPosition();
+            const model = editor.getModel();
+            const visibleSuggest = document.querySelector(".suggest-widget.visible");
+            if (visibleSuggest) {
+              editor.trigger("keyboard", "toggleSuggestionDetails", {});
+              return;
+            }
+            expandFrameForSuggest(pos);
+            waitForViewportExpansion(suggestFrameHeight).then(function () {
+              if (model && pos && isCursorInsideCallParens(model, pos)) {
+                editor.trigger("keyboard", "editor.action.triggerParameterHints", {});
+              } else {
+                editor.trigger("keyboard", "editor.action.triggerSuggest", {});
+              }
+            });
+          });
+
+          if (typeof MutationObserver !== "undefined") {
+            new MutationObserver(function () {
+              if (hasVisiblePopup()) {
+                expandFrameForSuggest(editor.getPosition());
+                ensureSuggestWidgetSize();
+              } else if (suggestFrameHeight > 0) {
+                scheduleSuggestCollapseCheck();
+              }
+            }).observe(document.body, {
+              subtree: true,
+              childList: true,
+              attributes: true,
+              attributeFilter: ["class"],
+            });
+          }
+
+          editor.onDidContentSizeChange(function () {
+            updateEditorHeight();
+          });
+
+          editor.onDidChangeModelContent(function () {
+            const val = editor.getValue();
+            clearTimeout(debounceTimer);
+            debounceTimer = setTimeout(function () {
+              sendValue(val);
+            }, 180);
+          });
+
+          editor.onDidBlurEditorText(function () {
+            clearTimeout(debounceTimer);
+            sendValue(editor.getValue());
+            scheduleSuggestCollapseCheck();
+          });
+
+          if (typeof ResizeObserver !== "undefined") {
+            new ResizeObserver(function () {
+              updateEditorHeight();
+            }).observe(container);
+          }
+
+          window.addEventListener("resize", function () {
+            applyEditorLayout(suggestFrameHeight > 0);
+          });
+
+          updateEditorHeight();
+        } else {
+          updateEditorHeight();
+        }
+      }
+
+      window.addEventListener("message", function (event) {
+        if (!event.data || event.data.type !== "streamlit:render") {
+          return;
+        }
+        applyRender(event.data.args || {});
+      });
+
+      require.config({
+        paths: {
+          vs: "https://cdn.jsdelivr.net/npm/monaco-editor@0.52.2/min/vs",
+        },
+      });
+
+      require(["vs/editor/editor.main"], function () {
+        monacoLoaded = true;
+        if (pendingArgs) {
+          const args = pendingArgs;
+          pendingArgs = null;
+          applyRender(args);
+        }
+      });
+
+      const container = document.getElementById("editor-container");
+      container.style.height = currentMinHeight + "px";
+      sendToStreamlit("streamlit:componentReady", { apiVersion: 1 });
+      setFrameHeight(currentMinHeight);
+    })();
+  </script>
+</body>
+</html>
