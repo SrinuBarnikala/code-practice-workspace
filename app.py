@@ -3,6 +3,7 @@ from __future__ import annotations
 import streamlit as st
 
 from components.code_editor import cleanup_unmounted_editor_state, render_code_editor
+from components.prompt_dialog import open_prompt_dialog, prepare_prompt_dialog_state
 from database.db import init_db
 from services import question_service as qs
 from services.execution_service import DEFAULT_TIMEOUT_SECONDS, execute_python_code
@@ -68,6 +69,13 @@ def _inject_minimal_styles(is_focused: bool = False) -> None:
     )
 
 
+@st.cache_resource
+def _ensure_db_initialized() -> bool:
+    """Initialize SQLite schema and WAL mode once per Streamlit process."""
+    init_db()
+    return True
+
+
 def _select_question(question_id: int | None) -> None:
     st.session_state["selected_question_id"] = question_id
     st.session_state["editing_question"] = False
@@ -77,6 +85,8 @@ def _select_question(question_id: int | None) -> None:
 
 
 def _select_cell(cell_id: int | None) -> None:
+    if st.session_state.get("selected_cell_id") == cell_id:
+        return
     st.session_state["selected_cell_id"] = cell_id
     qs.set_last_cell_id(cell_id)
 
@@ -165,13 +175,16 @@ def _render_sidebar(groups: list[dict], selected_question_id: int | None) -> Non
             st.caption("No groups yet. Use **Add Group** above to get started.")
             return
 
-        selected_question = (
-            qs.get_question(selected_question_id) if selected_question_id is not None else None
-        )
-        active_group_id = selected_question["group_id"] if selected_question else None
+        questions_by_group = qs.list_questions_by_group()
+        active_group_id = None
+        if selected_question_id is not None:
+            for gid, group_qs in questions_by_group.items():
+                if any(q["id"] == selected_question_id for q in group_qs):
+                    active_group_id = gid
+                    break
 
         for group in groups:
-            questions = qs.list_questions(group["id"])
+            questions = questions_by_group.get(group["id"], [])
             is_expanded = group["id"] == active_group_id or len(groups) == 1
             label = f"{group['title']} ({len(questions)})"
 
@@ -322,19 +335,23 @@ def _render_output_panel(cell: dict, show_meta: bool = True) -> None:
         st.error(f"Process exited with non-zero status ({cell['exit_code']}).")
 
 
+@st.fragment
 def _render_code_cell(
-    cell: dict,
+    question_id: int,
+    cell_id: int,
     index: int,
     is_active: bool,
     is_maximized: bool = False,
 ) -> None:
-    cell_id = cell["id"]
+    cell = qs.get_cell(cell_id)
+    if cell is None:
+        return
     cell_label = cell["title"] or f"Cell {index}"
 
     if is_maximized:
-        # Ultra-clean focused view: cell label, Run, Minimize, code editor, output.
-        label_col, run_col, min_col = st.columns(
-            [7.2, 1.4, 1.4],
+        # Ultra-clean focused view: cell label, Run, AI Help, Minimize, code editor, output.
+        label_col, run_col, ai_col, min_col = st.columns(
+            [6.0, 1.3, 1.4, 1.3],
             vertical_alignment="center",
         )
         with label_col:
@@ -346,10 +363,16 @@ def _render_code_cell(
                 type="primary",
                 use_container_width=True,
             )
+        with ai_col:
+            ai_help_clicked = st.button(
+                "AI Help",
+                key=f"ai_help_cell_{cell_id}",
+                use_container_width=True,
+            )
         with min_col:
             if st.button("Minimize", key=f"minimize_cell_{cell_id}", use_container_width=True):
                 st.session_state["maximized_cell_id"] = None
-                st.rerun()
+                st.rerun(scope="app")
 
         current_code = render_code_editor(
             cell_id=cell_id,
@@ -362,9 +385,22 @@ def _render_code_cell(
             qs.update_cell_code(cell_id, current_code)
             _select_cell(cell_id)
 
+        if ai_help_clicked:
+            _select_cell(cell_id)
+            question = qs.get_question(question_id)
+            if question is not None:
+                nonce = prepare_prompt_dialog_state()
+                open_prompt_dialog(
+                    question=question,
+                    cell=cell,
+                    current_code=current_code,
+                    nonce=nonce,
+                )
+
         if run_clicked:
             _select_cell(cell_id)
-            qs.update_cell_code(cell_id, current_code)
+            if current_code != cell["code"]:
+                qs.update_cell_code(cell_id, current_code)
             with st.spinner("Running..."):
                 result = execute_python_code(
                     current_code,
@@ -377,14 +413,14 @@ def _render_code_cell(
                 exit_code=result.exit_code,
                 execution_time_ms=result.execution_time_ms,
             )
-            st.rerun()
+            st.rerun(scope="fragment")
 
         _render_output_panel(cell, show_meta=False)
         return
 
     with st.container(border=True):
-        title_col, select_col, max_col, run_col, del_col = st.columns(
-            [4.8, 1.3, 1.5, 1.2, 1.2],
+        title_col, select_col, max_col, run_col, ai_col, del_col = st.columns(
+            [4.0, 1.1, 1.3, 1.0, 1.3, 1.1],
             vertical_alignment="center",
         )
         with title_col:
@@ -394,18 +430,25 @@ def _render_code_cell(
             if not is_active:
                 if st.button("Select", key=f"select_cell_{cell_id}", use_container_width=True):
                     _select_cell(cell_id)
-                    st.rerun()
+                    st.rerun(scope="app")
         with max_col:
             if st.button("Maximize", key=f"maximize_cell_{cell_id}", use_container_width=True):
                 _select_cell(cell_id)
                 st.session_state["maximized_cell_id"] = cell_id
-                st.rerun()
+                st.rerun(scope="app")
 
         with run_col:
             run_clicked = st.button(
                 "Run",
                 key=f"run_cell_{cell_id}",
                 type="primary",
+                use_container_width=True,
+            )
+
+        with ai_col:
+            ai_help_clicked = st.button(
+                "AI Help",
+                key=f"ai_help_cell_{cell_id}",
                 use_container_width=True,
             )
 
@@ -416,7 +459,7 @@ def _render_code_cell(
                 use_container_width=True,
             )
 
-        # Monaco Code Editor (auto-saves to SQLite on any change, auto-sizes to code)
+        # Monaco Code Editor (auto-saves to SQLite on debounced change/blur, auto-sizes to code)
         current_code = render_code_editor(
             cell_id=cell_id,
             saved_code=cell["code"],
@@ -428,6 +471,18 @@ def _render_code_cell(
             qs.update_cell_code(cell_id, current_code)
             _select_cell(cell_id)
 
+        if ai_help_clicked:
+            _select_cell(cell_id)
+            question = qs.get_question(question_id)
+            if question is not None:
+                nonce = prepare_prompt_dialog_state()
+                open_prompt_dialog(
+                    question=question,
+                    cell=cell,
+                    current_code=current_code,
+                    nonce=nonce,
+                )
+
         if delete_clicked:
             qs.delete_cell(cell_id)
             if st.session_state.get("maximized_cell_id") == cell_id:
@@ -435,11 +490,12 @@ def _render_code_cell(
             if st.session_state.get("selected_cell_id") == cell_id:
                 remaining_cells = qs.list_cells(cell["question_id"])
                 _select_cell(remaining_cells[0]["id"] if remaining_cells else None)
-            st.rerun()
+            st.rerun(scope="app")
 
         if run_clicked:
             _select_cell(cell_id)
-            qs.update_cell_code(cell_id, current_code)
+            if current_code != cell["code"]:
+                qs.update_cell_code(cell_id, current_code)
             with st.spinner("Running Python code..."):
                 result = execute_python_code(
                     current_code,
@@ -452,7 +508,7 @@ def _render_code_cell(
                 exit_code=result.exit_code,
                 execution_time_ms=result.execution_time_ms,
             )
-            st.rerun()
+            st.rerun(scope="fragment")
 
         _render_output_panel(cell, show_meta=True)
 
@@ -491,7 +547,8 @@ def _render_workspace(
         for idx, cell in enumerate(cells, start=1):
             if cell["id"] == maximized_cell_id:
                 _render_code_cell(
-                    cell=cell,
+                    question_id=question["id"],
+                    cell_id=cell["id"],
                     index=idx,
                     is_active=True,
                     is_maximized=True,
@@ -524,7 +581,8 @@ def _render_workspace(
 
     for idx, cell in enumerate(cells, start=1):
         _render_code_cell(
-            cell=cell,
+            question_id=question["id"],
+            cell_id=cell["id"],
             index=idx,
             is_active=(cell["id"] == active_cell_id),
             is_maximized=False,
@@ -537,7 +595,7 @@ def main() -> None:
         layout="wide",
         initial_sidebar_state="expanded",
     )
-    init_db()
+    _ensure_db_initialized()
 
     selected_question_id, selected_cell_id = _restore_workspace_state()
     groups = qs.list_groups()

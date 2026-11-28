@@ -4,6 +4,7 @@ import hmac
 import json
 import secrets
 import threading
+import time
 from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -13,6 +14,7 @@ import jedi
 from jedi.api.environment import InterpreterEnvironment
 
 MAX_COMPLETIONS = 150
+MAX_DOC_ITEMS = 25
 MAX_DOC_CHARS = 500
 COMPLETION_PATH = "/complete"
 SIGNATURE_PATH = "/signature"
@@ -21,6 +23,46 @@ TOKEN_HEADER = "X-Completion-Token"
 
 _JEDI_LOCK = threading.Lock()
 _JEDI_ENV = InterpreterEnvironment()
+
+_SEQ_LOCK = threading.Lock()
+_LATEST_SEQ: dict[str, int] = {
+    COMPLETION_PATH: 0,
+    SIGNATURE_PATH: 0,
+    HOVER_PATH: 0,
+}
+_METRICS: dict[str, float | int] = {
+    "requests": 0,
+    "skipped_stale": 0,
+    "last_lock_wait_ms": 0.0,
+    "last_jedi_ms": 0.0,
+}
+
+
+def _next_request_seq(kind: str) -> int:
+    with _SEQ_LOCK:
+        _LATEST_SEQ[kind] = _LATEST_SEQ.get(kind, 0) + 1
+        _METRICS["requests"] = int(_METRICS["requests"]) + 1
+        return _LATEST_SEQ[kind]
+
+
+def _is_stale_request(kind: str, seq: int) -> bool:
+    with _SEQ_LOCK:
+        if seq != _LATEST_SEQ.get(kind, 0):
+            _METRICS["skipped_stale"] = int(_METRICS["skipped_stale"]) + 1
+            return True
+        return False
+
+
+def _record_timing(lock_wait_ms: float, jedi_ms: float) -> None:
+    with _SEQ_LOCK:
+        _METRICS["last_lock_wait_ms"] = round(lock_wait_ms, 2)
+        _METRICS["last_jedi_ms"] = round(jedi_ms, 2)
+
+
+def get_completion_metrics() -> dict[str, float | int]:
+    """Return a snapshot of Jedi lock-wait, processing time, and skipped stale requests."""
+    with _SEQ_LOCK:
+        return dict(_METRICS)
 
 
 def _sort_prefix(name: str) -> str:
@@ -73,13 +115,20 @@ def get_python_completions(
     line_text = lines[safe_line - 1]
     safe_column = max(0, min(int(column), len(line_text)))
 
+    seq = _next_request_seq(COMPLETION_PATH)
+    wait_start = time.perf_counter()
     try:
         with _JEDI_LOCK:
+            lock_wait_ms = (time.perf_counter() - wait_start) * 1000.0
+            if _is_stale_request(COMPLETION_PATH, seq):
+                return []
+            jedi_start = time.perf_counter()
             script = jedi.Script(code=code, environment=_JEDI_ENV)
             completions = script.complete(safe_line, safe_column)
             limited = completions[:max_items]
-            include_doc = len(limited) <= 65
+            include_doc = len(limited) <= MAX_DOC_ITEMS
             items = [_format_completion(c, include_doc=include_doc) for c in limited]
+            _record_timing(lock_wait_ms, (time.perf_counter() - jedi_start) * 1000.0)
     except Exception:
         return []
 
@@ -98,8 +147,14 @@ def _clamp_position(code: str, line: int, column: int) -> tuple[int, int]:
 def get_python_signatures(code: str, line: int, column: int) -> dict[str, Any]:
     """Return Monaco-compatible SignatureHelp data using Jedi."""
     safe_line, safe_column = _clamp_position(code, line, column)
+    seq = _next_request_seq(SIGNATURE_PATH)
+    wait_start = time.perf_counter()
     try:
         with _JEDI_LOCK:
+            lock_wait_ms = (time.perf_counter() - wait_start) * 1000.0
+            if _is_stale_request(SIGNATURE_PATH, seq):
+                return {"signatures": [], "activeSignature": 0, "activeParameter": 0}
+            jedi_start = time.perf_counter()
             script = jedi.Script(code=code, environment=_JEDI_ENV)
             sigs = script.get_signatures(safe_line, safe_column)
             result_sigs: list[dict[str, Any]] = []
@@ -140,6 +195,7 @@ def get_python_signatures(code: str, line: int, column: int) -> dict[str, Any]:
                         "activeParameter": sig_active_param,
                     }
                 )
+            _record_timing(lock_wait_ms, (time.perf_counter() - jedi_start) * 1000.0)
     except Exception:
         return {"signatures": [], "activeSignature": 0, "activeParameter": 0}
 
@@ -153,8 +209,14 @@ def get_python_signatures(code: str, line: int, column: int) -> dict[str, Any]:
 def get_python_hover(code: str, line: int, column: int) -> dict[str, Any]:
     """Return Markdown hover info (signature + docstring) using Jedi."""
     safe_line, safe_column = _clamp_position(code, line, column)
+    seq = _next_request_seq(HOVER_PATH)
+    wait_start = time.perf_counter()
     try:
         with _JEDI_LOCK:
+            lock_wait_ms = (time.perf_counter() - wait_start) * 1000.0
+            if _is_stale_request(HOVER_PATH, seq):
+                return {"contents": ""}
+            jedi_start = time.perf_counter()
             script = jedi.Script(code=code, environment=_JEDI_ENV)
             names = script.help(safe_line, safe_column)
             blocks: list[str] = []
@@ -173,6 +235,7 @@ def get_python_hover(code: str, line: int, column: int) -> dict[str, Any]:
                     blocks.append(f"```python\n{parts[0].strip()}\n```\n\n{parts[1].strip()}")
                 else:
                     blocks.append(f"```python\n{parts[0].strip()}\n```")
+            _record_timing(lock_wait_ms, (time.perf_counter() - jedi_start) * 1000.0)
     except Exception:
         return {"contents": ""}
 

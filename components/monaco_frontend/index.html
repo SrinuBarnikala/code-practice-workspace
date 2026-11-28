@@ -50,6 +50,34 @@
 
       const SUGGEST_DROPDOWN_BUFFER = 280;
       const MIN_POPUP_EDITOR_HEIGHT = 300;
+      const SYNC_DEBOUNCE_MS = 1200;
+      const INTELLISENSE_DEBOUNCE_MS = 150;
+
+      function waitDebounce(ms, token) {
+        return new Promise(function (resolve) {
+          if (!ms || (token && token.isCancellationRequested)) {
+            resolve(!(token && token.isCancellationRequested));
+            return;
+          }
+          let settled = false;
+          let timer = null;
+          const disposable = token
+            ? token.onCancellationRequested(function () {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                disposable.dispose();
+                resolve(false);
+              })
+            : { dispose: function () {} };
+          timer = setTimeout(function () {
+            if (settled) return;
+            settled = true;
+            disposable.dispose();
+            resolve(!(token && token.isCancellationRequested));
+          }, ms);
+        });
+      }
 
       function getEndpointUrl(suffix) {
         if (!completionUrl) return "";
@@ -221,15 +249,22 @@
 
         monaco.languages.registerCompletionItemProvider("python", {
           triggerCharacters: ["."],
-          provideCompletionItems: async function (model, position, _context, token) {
+          provideCompletionItems: async function (model, position, context, token) {
             if (!completionUrl || !completionToken || token.isCancellationRequested) {
               return { suggestions: [] };
             }
 
-            // Expand editor layout synchronously BEFORE Monaco lays out the suggest widget,
-            // and guard against premature collapse while Jedi is responding.
+            const isImmediateTrigger =
+              (context && context.triggerCharacter === ".") ||
+              (context && context.triggerKind === monaco.languages.CompletionTriggerKind.Invoke);
+            if (!isImmediateTrigger) {
+              const proceed = await waitDebounce(INTELLISENSE_DEBOUNCE_MS, token);
+              if (!proceed) {
+                return { suggestions: [] };
+              }
+            }
+
             pendingPopupRequests++;
-            expandFrameForSuggest(position);
 
             const controller = new AbortController();
             const cancelDisposable = token.onCancellationRequested(function () {
@@ -308,8 +343,20 @@
               return null;
             }
 
+            if (!isCursorInsideCallParens(model, position)) {
+              return null;
+            }
+
+            const proceed = await waitDebounce(INTELLISENSE_DEBOUNCE_MS, token);
+            if (!proceed) {
+              return null;
+            }
+
+            if (!isCursorInsideCallParens(model, position)) {
+              return null;
+            }
+
             pendingPopupRequests++;
-            expandFrameForSuggest(position);
 
             const controller = new AbortController();
             const cancelDisposable = token.onCancellationRequested(function () {
@@ -556,20 +603,67 @@
             });
           });
 
+          function isPopupNode(node) {
+            if (!node || node.nodeType !== 1 || !node.classList) return false;
+            return (
+              node.classList.contains("suggest-widget") ||
+              node.classList.contains("parameter-hints-widget") ||
+              node.classList.contains("monaco-hover")
+            );
+          }
+
           if (typeof MutationObserver !== "undefined") {
-            new MutationObserver(function () {
-              if (hasVisiblePopup()) {
-                expandFrameForSuggest(editor.getPosition());
-                ensureSuggestWidgetSize();
-              } else if (suggestFrameHeight > 0) {
-                scheduleSuggestCollapseCheck();
+            let popupCheckQueued = false;
+            new MutationObserver(function (mutations) {
+              let relevant = false;
+              for (let i = 0; i < mutations.length; i++) {
+                const m = mutations[i];
+                if (isPopupNode(m.target)) {
+                  relevant = true;
+                  break;
+                }
+                if (m.type === "childList") {
+                  for (let j = 0; j < m.addedNodes.length; j++) {
+                    if (isPopupNode(m.addedNodes[j])) {
+                      relevant = true;
+                      break;
+                    }
+                  }
+                  if (relevant) break;
+                  for (let j = 0; j < m.removedNodes.length; j++) {
+                    if (isPopupNode(m.removedNodes[j])) {
+                      relevant = true;
+                      break;
+                    }
+                  }
+                  if (relevant) break;
+                }
               }
-            }).observe(document.body, {
+              if (!relevant || popupCheckQueued) return;
+              popupCheckQueued = true;
+              requestAnimationFrame(function () {
+                popupCheckQueued = false;
+                if (hasVisiblePopup()) {
+                  expandFrameForSuggest(editor.getPosition());
+                  ensureSuggestWidgetSize();
+                } else if (suggestFrameHeight > 0) {
+                  scheduleSuggestCollapseCheck();
+                }
+              });
+            }).observe(container, {
               subtree: true,
               childList: true,
               attributes: true,
               attributeFilter: ["class"],
             });
+          }
+
+          function flushPendingValue() {
+            clearTimeout(debounceTimer);
+            debounceTimer = null;
+            if (editor) {
+              sendValue(editor.getValue());
+            }
           }
 
           editor.onDidContentSizeChange(function () {
@@ -580,14 +674,24 @@
             const val = editor.getValue();
             clearTimeout(debounceTimer);
             debounceTimer = setTimeout(function () {
+              debounceTimer = null;
               sendValue(val);
-            }, 180);
+            }, SYNC_DEBOUNCE_MS);
           });
 
           editor.onDidBlurEditorText(function () {
-            clearTimeout(debounceTimer);
-            sendValue(editor.getValue());
+            flushPendingValue();
             scheduleSuggestCollapseCheck();
+          });
+
+          window.addEventListener("blur", function () {
+            flushPendingValue();
+          });
+
+          document.addEventListener("visibilitychange", function () {
+            if (document.hidden) {
+              flushPendingValue();
+            }
           });
 
           if (typeof ResizeObserver !== "undefined") {

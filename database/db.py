@@ -18,7 +18,6 @@ def get_connection(db_path: Path | str | None = None) -> sqlite3.Connection:
     conn = sqlite3.connect(str(target_path), timeout=30.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
-    conn.execute("PRAGMA journal_mode = WAL;")
     return conn
 
 
@@ -37,7 +36,8 @@ def db_session(db_path: Path | str | None = None) -> Iterator[sqlite3.Connection
 
 
 def init_db(db_path: Path | str | None = None) -> None:
-    """Initialize the database schema if it does not already exist."""
+    """Initialize the database schema and persistent WAL mode if not already configured."""
     schema_sql = SCHEMA_PATH.read_text(encoding="utf-8")
     with db_session(db_path) as conn:
+        conn.execute("PRAGMA journal_mode = WAL;")
         conn.executescript(schema_sql)

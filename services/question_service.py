@@ -95,6 +95,25 @@ def list_questions(
         return [dict(r) for r in rows]
 
 
+def list_questions_by_group(
+    db_path: Path | str | None = None,
+) -> dict[int, list[dict[str, Any]]]:
+    """Fetch all questions in a single query and group them by group_id."""
+    grouped: dict[int, list[dict[str, Any]]] = {}
+    with db_session(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT id, group_id, title, description, created_at, updated_at
+            FROM questions
+            ORDER BY id ASC
+            """
+        ).fetchall()
+        for r in rows:
+            item = dict(r)
+            grouped.setdefault(int(item["group_id"]), []).append(item)
+    return grouped
+
+
 def get_question(question_id: int, db_path: Path | str | None = None) -> dict[str, Any] | None:
     with db_session(db_path) as conn:
         row = conn.execute(
@@ -183,6 +202,20 @@ def delete_question(question_id: int, db_path: Path | str | None = None) -> None
 # ---------------------------------------------------------------------------
 # Code Cells
 # ---------------------------------------------------------------------------
+
+
+def get_cell(cell_id: int, db_path: Path | str | None = None) -> dict[str, Any] | None:
+    with db_session(db_path) as conn:
+        row = conn.execute(
+            """
+            SELECT id, question_id, title, code, stdout, stderr, exit_code,
+                   execution_time_ms, position, created_at, updated_at, last_run_at
+            FROM code_cells
+            WHERE id = ?
+            """,
+            (cell_id,),
+        ).fetchone()
+        return _row_to_dict(row)
 
 
 def list_cells(question_id: int, db_path: Path | str | None = None) -> list[dict[str, Any]]:
