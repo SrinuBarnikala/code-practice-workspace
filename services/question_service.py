@@ -8,6 +8,7 @@ from database.db import db_session
 
 STATE_LAST_QUESTION_ID = "last_question_id"
 STATE_LAST_CELL_ID = "last_cell_id"
+STATE_EXECUTION_TIMEOUT_SECONDS = "execution_timeout_seconds"
 
 
 def _row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
@@ -404,3 +405,30 @@ def get_last_cell_id(db_path: Path | str | None = None) -> int | None:
             return None
         exists = conn.execute("SELECT 1 FROM code_cells WHERE id = ?", (cell_id,)).fetchone()
         return cell_id if exists is not None else None
+
+
+def get_execution_timeout_seconds(
+    default: float = 10.0,
+    db_path: Path | str | None = None,
+) -> float:
+    with db_session(db_path) as conn:
+        raw = _get_app_state_in_conn(conn, STATE_EXECUTION_TIMEOUT_SECONDS)
+        if raw is None:
+            return default
+        try:
+            value = float(raw)
+        except ValueError:
+            return default
+        return value if value > 0 else default
+
+
+def set_execution_timeout_seconds(
+    timeout_seconds: float,
+    db_path: Path | str | None = None,
+) -> None:
+    with db_session(db_path) as conn:
+        _set_app_state_in_conn(
+            conn,
+            STATE_EXECUTION_TIMEOUT_SECONDS,
+            str(float(timeout_seconds)),
+        )

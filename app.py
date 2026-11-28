@@ -1,12 +1,42 @@
 from __future__ import annotations
 
+import atexit
+
 import streamlit as st
 
 from components.code_editor import cleanup_unmounted_editor_state, render_code_editor
 from components.prompt_dialog import open_prompt_dialog, prepare_prompt_dialog_state
 from database.db import init_db
 from services import question_service as qs
-from services.execution_service import DEFAULT_TIMEOUT_SECONDS, execute_python_code
+from services.execution_service import (
+    DEFAULT_MAX_OUTPUT_BYTES,
+    DEFAULT_TIMEOUT_SECONDS,
+    EXIT_CODE_STOPPED,
+    EXIT_CODE_TIMEOUT,
+    MAX_TIMEOUT_SECONDS,
+    MIN_TIMEOUT_SECONDS,
+    STATUS_ERROR,
+    STATUS_OUTPUT_LIMITED,
+    STATUS_RUNNING,
+    STATUS_STOPPED,
+    STATUS_SUCCESS,
+    STATUS_TIMEOUT,
+    ExecutionHandle,
+    ExecutionManager,
+    ExecutionResult,
+)
+
+_FAST_EXECUTION_WAIT_SECONDS = 0.15
+_POLL_INTERVAL_SECONDS = 0.25
+
+_STATUS_LABELS: dict[str, str] = {
+    STATUS_RUNNING: "Running",
+    STATUS_SUCCESS: "Success",
+    STATUS_ERROR: "Error",
+    STATUS_TIMEOUT: "Timed out",
+    STATUS_STOPPED: "Stopped",
+    STATUS_OUTPUT_LIMITED: "Output limited",
+}
 
 
 def _inject_minimal_styles(is_focused: bool = False) -> None:
@@ -73,6 +103,39 @@ def _inject_minimal_styles(is_focused: bool = False) -> None:
 def _ensure_db_initialized() -> bool:
     """Initialize SQLite schema and WAL mode once per Streamlit process."""
     init_db()
+    return True
+
+
+@st.cache_resource
+def _get_execution_manager() -> ExecutionManager:
+    """Create a single process-wide ExecutionManager for non-blocking cell runs."""
+    manager = ExecutionManager()
+    atexit.register(manager.stop_all)
+    return manager
+
+
+def _get_configured_timeout_seconds() -> float:
+    if "execution_timeout_seconds" not in st.session_state:
+        saved = qs.get_execution_timeout_seconds(default=DEFAULT_TIMEOUT_SECONDS)
+        clamped = min(MAX_TIMEOUT_SECONDS, max(MIN_TIMEOUT_SECONDS, float(saved)))
+        st.session_state["execution_timeout_seconds"] = clamped
+    return float(st.session_state["execution_timeout_seconds"])
+
+
+def _persist_execution_if_needed(cell_id: int, handle: ExecutionHandle | None) -> bool:
+    """Persist a completed execution result to SQLite at most once."""
+    if handle is None or handle.is_running:
+        return False
+    if not handle.mark_persisted():
+        return False
+    result = handle.snapshot()
+    qs.save_cell_execution(
+        cell_id=cell_id,
+        stdout=result.stdout,
+        stderr=result.stderr,
+        exit_code=result.exit_code if result.exit_code is not None else 1,
+        execution_time_ms=result.execution_time_ms,
+    )
     return True
 
 
@@ -168,6 +231,23 @@ def _render_sidebar(groups: list[dict], selected_question_id: int | None) -> Non
                         except ValueError as exc:
                             st.error(str(exc))
 
+        # --- Execution Settings ---
+        with st.expander("Execution Settings", expanded=False):
+            current_timeout = int(round(_get_configured_timeout_seconds()))
+            new_timeout = st.number_input(
+                "Timeout (seconds)",
+                min_value=int(MIN_TIMEOUT_SECONDS),
+                max_value=int(MAX_TIMEOUT_SECONDS),
+                value=current_timeout,
+                step=1,
+                key="execution_timeout_input",
+                help="Maximum time a code cell can run before being terminated.",
+            )
+            if float(new_timeout) != float(st.session_state.get("execution_timeout_seconds", DEFAULT_TIMEOUT_SECONDS)):
+                st.session_state["execution_timeout_seconds"] = float(new_timeout)
+                qs.set_execution_timeout_seconds(float(new_timeout))
+            st.caption(f"Output limit: {DEFAULT_MAX_OUTPUT_BYTES // (1024 * 1024)} MB per run")
+
         st.divider()
         st.subheader("Question Groups")
 
@@ -245,6 +325,9 @@ def _render_question_header(question: dict, groups: list[dict]) -> None:
             c1, c2, _ = st.columns([1.5, 1.5, 6])
             with c1:
                 if st.button("Confirm Delete", type="primary", use_container_width=True):
+                    manager = _get_execution_manager()
+                    for c in qs.list_cells(question["id"]):
+                        manager.clear_cell(c["id"])
                     qs.delete_question(question["id"])
                     remaining = qs.list_questions()
                     next_q = remaining[0]["id"] if remaining else None
@@ -306,33 +389,95 @@ def _render_question_header(question: dict, groups: list[dict]) -> None:
             st.caption("No description added yet. Click **Edit** to add problem details.")
 
 
-def _render_output_panel(cell: dict, show_meta: bool = True) -> None:
-    has_run = cell["last_run_at"] is not None
-    if not has_run:
-        return
+def _derive_persisted_status(cell: dict) -> str:
+    exit_code = cell.get("exit_code")
+    stderr = str(cell.get("stderr") or "")
+    if exit_code == EXIT_CODE_TIMEOUT:
+        return STATUS_TIMEOUT
+    if exit_code == EXIT_CODE_STOPPED:
+        return STATUS_STOPPED
+    if exit_code not in (None, 0) or stderr.strip():
+        return STATUS_ERROR
+    return STATUS_SUCCESS
+
+
+def _render_output_panel(
+    cell: dict,
+    live_result: ExecutionResult | None = None,
+    show_meta: bool = True,
+) -> None:
+    if live_result is not None and live_result.status != STATUS_RUNNING:
+        status = live_result.status
+        stdout = live_result.stdout
+        stderr = live_result.stderr
+        exit_code = live_result.exit_code
+        execution_time_ms = live_result.execution_time_ms
+        output_truncated = live_result.output_truncated
+    else:
+        if cell["last_run_at"] is None:
+            return
+        status = _derive_persisted_status(cell)
+        stdout = str(cell["stdout"] or "")
+        stderr = str(cell["stderr"] or "")
+        exit_code = cell["exit_code"]
+        execution_time_ms = cell["execution_time_ms"]
+        output_truncated = False
 
     if show_meta:
-        meta_parts = []
-        if cell["exit_code"] is not None:
-            meta_parts.append(f"Exit code: {cell['exit_code']}")
-        if cell["execution_time_ms"] is not None:
-            meta_parts.append(f"{cell['execution_time_ms']} ms")
-        if meta_parts:
-            st.caption(" · ".join(meta_parts))
+        meta_parts = [f"Status: {_STATUS_LABELS.get(status, status)}"]
+        if exit_code is not None:
+            meta_parts.append(f"Exit code: {exit_code}")
+        if execution_time_ms is not None:
+            meta_parts.append(f"{execution_time_ms} ms")
+        st.caption(" · ".join(meta_parts))
 
-    if cell["stdout"]:
+    if output_truncated or status == STATUS_OUTPUT_LIMITED:
+        st.warning("Output exceeded the 1 MB limit and was truncated.")
+
+    if stdout:
         st.markdown("**Output**")
-        st.code(cell["stdout"], language="text")
-    elif not cell["stderr"] and cell["exit_code"] == 0:
+        st.code(stdout, language="text")
+    elif not stderr and status == STATUS_SUCCESS:
         st.markdown("**Output**")
         st.caption("Program finished with no output.")
 
-    if cell["stderr"]:
+    if status == STATUS_STOPPED:
+        st.warning(stderr or "Execution stopped by user.")
+    elif status == STATUS_TIMEOUT:
         st.markdown("**Error**")
-        st.error(cell["stderr"])
-    elif cell["exit_code"] not in (None, 0):
+        st.error(stderr or "Execution timed out.")
+    elif stderr:
         st.markdown("**Error**")
-        st.error(f"Process exited with non-zero status ({cell['exit_code']}).")
+        st.error(stderr)
+    elif exit_code not in (None, 0):
+        st.markdown("**Error**")
+        st.error(f"Process exited with non-zero status ({exit_code}).")
+
+
+@st.fragment(run_every=_POLL_INTERVAL_SECONDS)
+def _render_running_monitor(cell_id: int, timeout_seconds: float) -> None:
+    """Poll only this running cell's status without disturbing Monaco or other cells."""
+    manager = _get_execution_manager()
+    handle = manager.get_handle(cell_id)
+    if handle is None:
+        return
+
+    snapshot = handle.snapshot()
+    if snapshot.status != STATUS_RUNNING:
+        _persist_execution_if_needed(cell_id, handle)
+        st.rerun(scope="app")
+        return
+
+    elapsed_s = snapshot.execution_time_ms / 1000.0
+    st.info(f"Running... ({elapsed_s:.1f}s / {timeout_seconds:g}s)")
+    if snapshot.output_truncated:
+        st.warning("Output limit reached. Additional output is being discarded.")
+    if snapshot.stdout:
+        st.markdown("**Output (live)**")
+        st.code(snapshot.stdout, language="text")
+    if snapshot.stderr:
+        st.markdown("**Error (live)**")
+        st.error(snapshot.stderr)
 
 
 @st.fragment
@@ -348,8 +493,18 @@ def _render_code_cell(
         return
     cell_label = cell["title"] or f"Cell {index}"
 
+    manager = _get_execution_manager()
+    timeout_seconds = _get_configured_timeout_seconds()
+    handle = manager.get_handle(cell_id)
+    if handle is not None and not handle.is_running:
+        if _persist_execution_if_needed(cell_id, handle):
+            cell = qs.get_cell(cell_id) or cell
+
+    is_running = handle is not None and handle.is_running
+    live_result = handle.snapshot() if handle is not None else None
+
     if is_maximized:
-        # Ultra-clean focused view: cell label, Run, AI Help, Minimize, code editor, output.
+        # Ultra-clean focused view: cell label, Run/Stop, AI Help, Minimize, code editor, output.
         label_col, run_col, ai_col, min_col = st.columns(
             [6.0, 1.3, 1.4, 1.3],
             vertical_alignment="center",
@@ -357,12 +512,22 @@ def _render_code_cell(
         with label_col:
             st.markdown(f"**{cell_label}**")
         with run_col:
-            run_clicked = st.button(
-                "Run",
-                key=f"run_cell_{cell_id}",
-                type="primary",
-                use_container_width=True,
-            )
+            if is_running:
+                run_clicked = False
+                stop_clicked = st.button(
+                    "Stop",
+                    key=f"stop_cell_{cell_id}",
+                    type="secondary",
+                    use_container_width=True,
+                )
+            else:
+                stop_clicked = False
+                run_clicked = st.button(
+                    "Run",
+                    key=f"run_cell_{cell_id}",
+                    type="primary",
+                    use_container_width=True,
+                )
         with ai_col:
             ai_help_clicked = st.button(
                 "AI Help",
@@ -397,25 +562,32 @@ def _render_code_cell(
                     nonce=nonce,
                 )
 
+        if stop_clicked:
+            manager.stop_execution(cell_id)
+            if handle is not None:
+                handle.wait(timeout=1.0)
+                _persist_execution_if_needed(cell_id, handle)
+            st.rerun(scope="fragment")
+
         if run_clicked:
             _select_cell(cell_id)
             if current_code != cell["code"]:
                 qs.update_cell_code(cell_id, current_code)
-            with st.spinner("Running..."):
-                result = execute_python_code(
-                    current_code,
-                    timeout_seconds=DEFAULT_TIMEOUT_SECONDS,
-                )
-            qs.save_cell_execution(
+            new_handle = manager.start_execution(
                 cell_id=cell_id,
-                stdout=result.stdout,
-                stderr=result.stderr,
-                exit_code=result.exit_code,
-                execution_time_ms=result.execution_time_ms,
+                code=current_code,
+                timeout_seconds=timeout_seconds,
+                max_output_bytes=DEFAULT_MAX_OUTPUT_BYTES,
             )
+            new_handle.wait(timeout=_FAST_EXECUTION_WAIT_SECONDS)
+            if not new_handle.is_running:
+                _persist_execution_if_needed(cell_id, new_handle)
             st.rerun(scope="fragment")
 
-        _render_output_panel(cell, show_meta=False)
+        if is_running:
+            _render_running_monitor(cell_id=cell_id, timeout_seconds=timeout_seconds)
+        else:
+            _render_output_panel(cell, live_result=live_result, show_meta=True)
         return
 
     with st.container(border=True):
@@ -438,12 +610,22 @@ def _render_code_cell(
                 st.rerun(scope="app")
 
         with run_col:
-            run_clicked = st.button(
-                "Run",
-                key=f"run_cell_{cell_id}",
-                type="primary",
-                use_container_width=True,
-            )
+            if is_running:
+                run_clicked = False
+                stop_clicked = st.button(
+                    "Stop",
+                    key=f"stop_cell_{cell_id}",
+                    type="secondary",
+                    use_container_width=True,
+                )
+            else:
+                stop_clicked = False
+                run_clicked = st.button(
+                    "Run",
+                    key=f"run_cell_{cell_id}",
+                    type="primary",
+                    use_container_width=True,
+                )
 
         with ai_col:
             ai_help_clicked = st.button(
@@ -484,6 +666,7 @@ def _render_code_cell(
                 )
 
         if delete_clicked:
+            manager.clear_cell(cell_id)
             qs.delete_cell(cell_id)
             if st.session_state.get("maximized_cell_id") == cell_id:
                 st.session_state["maximized_cell_id"] = None
@@ -492,25 +675,32 @@ def _render_code_cell(
                 _select_cell(remaining_cells[0]["id"] if remaining_cells else None)
             st.rerun(scope="app")
 
+        if stop_clicked:
+            manager.stop_execution(cell_id)
+            if handle is not None:
+                handle.wait(timeout=1.0)
+                _persist_execution_if_needed(cell_id, handle)
+            st.rerun(scope="fragment")
+
         if run_clicked:
             _select_cell(cell_id)
             if current_code != cell["code"]:
                 qs.update_cell_code(cell_id, current_code)
-            with st.spinner("Running Python code..."):
-                result = execute_python_code(
-                    current_code,
-                    timeout_seconds=DEFAULT_TIMEOUT_SECONDS,
-                )
-            qs.save_cell_execution(
+            new_handle = manager.start_execution(
                 cell_id=cell_id,
-                stdout=result.stdout,
-                stderr=result.stderr,
-                exit_code=result.exit_code,
-                execution_time_ms=result.execution_time_ms,
+                code=current_code,
+                timeout_seconds=timeout_seconds,
+                max_output_bytes=DEFAULT_MAX_OUTPUT_BYTES,
             )
+            new_handle.wait(timeout=_FAST_EXECUTION_WAIT_SECONDS)
+            if not new_handle.is_running:
+                _persist_execution_if_needed(cell_id, new_handle)
             st.rerun(scope="fragment")
 
-        _render_output_panel(cell, show_meta=True)
+        if is_running:
+            _render_running_monitor(cell_id=cell_id, timeout_seconds=timeout_seconds)
+        else:
+            _render_output_panel(cell, live_result=live_result, show_meta=True)
 
 
 def _render_workspace(
