@@ -1,14 +1,34 @@
 from __future__ import annotations
 
+import math
 import sqlite3
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from database.db import db_session
 
 STATE_LAST_QUESTION_ID = "last_question_id"
 STATE_LAST_CELL_ID = "last_cell_id"
 STATE_EXECUTION_TIMEOUT_SECONDS = "execution_timeout_seconds"
+
+SIDEBAR_PAGE_SIZE_ALL = "All"
+SIDEBAR_PAGE_SIZE_OPTIONS: tuple[int | str, ...] = (5, 10, 15, 20, SIDEBAR_PAGE_SIZE_ALL)
+SIDEBAR_DEFAULT_PAGE_SIZE: int = 10
+
+
+@dataclass(frozen=True)
+class SidebarPageSlice:
+    page: int
+    total_pages: int
+    start_index: int
+    end_index: int
+    start_display: int
+    end_display: int
+    total_items: int
+    has_prev: bool
+    has_next: bool
+    page_size: int | str
 
 
 def _row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
@@ -432,3 +452,89 @@ def set_execution_timeout_seconds(
             STATE_EXECUTION_TIMEOUT_SECONDS,
             str(float(timeout_seconds)),
         )
+
+
+# ---------------------------------------------------------------------------
+# Dynamic Numbering & Sidebar Pagination Helpers (UI-Independent)
+# ---------------------------------------------------------------------------
+
+
+def format_numbered_question_title(number: int, title: str) -> str:
+    """Format a question title with its 1-based group display number."""
+    return f"{int(number)}) {title}"
+
+
+def get_question_number_in_group(
+    question_id: int,
+    group_questions: Sequence[dict[str, Any]],
+) -> int | None:
+    """Return the 1-based sequential number of `question_id` within its group."""
+    for idx, q in enumerate(group_questions, start=1):
+        if int(q["id"]) == int(question_id):
+            return idx
+    return None
+
+
+def paginate_group_questions(
+    questions: Sequence[dict[str, Any]],
+    page: int = 1,
+    page_size: int | str = SIDEBAR_DEFAULT_PAGE_SIZE,
+) -> tuple[list[tuple[int, dict[str, Any]]], SidebarPageSlice]:
+    """Slice a group's questions for sidebar pagination while keeping continuous 1-based numbering."""
+    total = len(questions)
+    if total == 0:
+        return [], SidebarPageSlice(
+            page=1,
+            total_pages=1,
+            start_index=0,
+            end_index=0,
+            start_display=0,
+            end_display=0,
+            total_items=0,
+            has_prev=False,
+            has_next=False,
+            page_size=page_size,
+        )
+
+    if page_size == SIDEBAR_PAGE_SIZE_ALL:
+        meta = SidebarPageSlice(
+            page=1,
+            total_pages=1,
+            start_index=0,
+            end_index=total,
+            start_display=1,
+            end_display=total,
+            total_items=total,
+            has_prev=False,
+            has_next=False,
+            page_size=SIDEBAR_PAGE_SIZE_ALL,
+        )
+        numbered = [(idx, q) for idx, q in enumerate(questions, start=1)]
+        return numbered, meta
+
+    numeric_size = int(page_size)
+    if numeric_size <= 0:
+        raise ValueError("Sidebar page size must be a positive integer or 'All'.")
+
+    total_pages = max(1, math.ceil(total / numeric_size))
+    safe_page = max(1, min(int(page), total_pages))
+    start_idx = (safe_page - 1) * numeric_size
+    end_idx = min(total, start_idx + numeric_size)
+
+    meta = SidebarPageSlice(
+        page=safe_page,
+        total_pages=total_pages,
+        start_index=start_idx,
+        end_index=end_idx,
+        start_display=start_idx + 1,
+        end_display=end_idx,
+        total_items=total,
+        has_prev=safe_page > 1,
+        has_next=safe_page < total_pages,
+        page_size=numeric_size,
+    )
+    numbered = [
+        (start_idx + offset + 1, q)
+        for offset, q in enumerate(questions[start_idx:end_idx])
+    ]
+    return numbered, meta

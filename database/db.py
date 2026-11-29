@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import os
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_DB_PATH = PROJECT_ROOT / "data" / "coding_practice.db"
+DEFAULT_DB_PATH = Path(
+    os.environ.get("CODING_TRACKER_DB_PATH") or (PROJECT_ROOT / "data" / "coding_practice.db")
+)
 SCHEMA_PATH = Path(__file__).resolve().parent / "schema.sql"
 
 

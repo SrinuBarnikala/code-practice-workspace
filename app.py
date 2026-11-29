@@ -5,6 +5,7 @@ import atexit
 import streamlit as st
 
 from components.code_editor import cleanup_unmounted_editor_state, render_code_editor
+from components.import_workspace import render_import_workspace
 from components.prompt_dialog import open_prompt_dialog, prepare_prompt_dialog_state
 from database.db import init_db
 from services import question_service as qs
@@ -144,6 +145,7 @@ def _select_question(question_id: int | None) -> None:
     st.session_state["editing_question"] = False
     st.session_state["confirm_delete_question"] = False
     st.session_state["maximized_cell_id"] = None
+    st.session_state["show_import_workspace"] = False
     qs.set_last_question_id(question_id)
 
 
@@ -178,7 +180,20 @@ def _restore_workspace_state() -> tuple[int | None, int | None]:
     return selected_q, st.session_state.get("selected_cell_id")
 
 
-def _render_sidebar(groups: list[dict], selected_question_id: int | None) -> None:
+def _set_sidebar_group_page(group_id: int, target_page: int) -> None:
+    st.session_state[f"sidebar_group_page_{group_id}"] = max(1, int(target_page))
+
+
+def _on_sidebar_page_size_change(group_id: int, widget_key: str) -> None:
+    st.session_state[f"sidebar_group_page_size_{group_id}"] = st.session_state[widget_key]
+    st.session_state[f"sidebar_group_page_{group_id}"] = 1
+
+
+def _render_sidebar(
+    groups: list[dict],
+    selected_question_id: int | None,
+    questions_by_group: dict[int, list[dict]],
+) -> None:
     with st.sidebar:
         st.title("Python Practice")
         st.caption("Local SQLite workspace")
@@ -231,6 +246,18 @@ def _render_sidebar(groups: list[dict], selected_question_id: int | None) -> Non
                         except ValueError as exc:
                             st.error(str(exc))
 
+        # --- Import Questions ---
+        is_importing = bool(st.session_state.get("show_import_workspace", False))
+        if st.button(
+            "Import Questions",
+            key="open_import_workspace",
+            type="primary" if is_importing else "secondary",
+            use_container_width=True,
+        ):
+            st.session_state["show_import_workspace"] = True
+            st.session_state["maximized_cell_id"] = None
+            st.rerun()
+
         # --- Execution Settings ---
         with st.expander("Execution Settings", expanded=False):
             current_timeout = int(round(_get_configured_timeout_seconds()))
@@ -255,7 +282,6 @@ def _render_sidebar(groups: list[dict], selected_question_id: int | None) -> Non
             st.caption("No groups yet. Use **Add Group** above to get started.")
             return
 
-        questions_by_group = qs.list_questions_by_group()
         active_group_id = None
         if selected_question_id is not None:
             for gid, group_qs in questions_by_group.items():
@@ -264,19 +290,48 @@ def _render_sidebar(groups: list[dict], selected_question_id: int | None) -> Non
                     break
 
         for group in groups:
-            questions = questions_by_group.get(group["id"], [])
-            is_expanded = group["id"] == active_group_id or len(groups) == 1
+            gid = int(group["id"])
+            questions = questions_by_group.get(gid, [])
+            is_expanded = gid == active_group_id or len(groups) == 1
             label = f"{group['title']} ({len(questions)})"
 
             with st.expander(label, expanded=is_expanded):
                 if not questions:
                     st.caption("No questions in this group.")
                 else:
-                    for question in questions:
+                    page_key = f"sidebar_group_page_{gid}"
+                    size_key = f"sidebar_group_page_size_{gid}"
+                    size_widget_key = f"sidebar_group_size_select_{gid}"
+
+                    current_page = int(st.session_state.get(page_key, 1))
+                    current_size = st.session_state.get(size_key, qs.SIDEBAR_DEFAULT_PAGE_SIZE)
+                    if current_size not in qs.SIDEBAR_PAGE_SIZE_OPTIONS:
+                        current_size = qs.SIDEBAR_DEFAULT_PAGE_SIZE
+
+                    numbered_items, page_meta = qs.paginate_group_questions(
+                        questions,
+                        page=current_page,
+                        page_size=current_size,
+                    )
+                    st.session_state[page_key] = page_meta.page
+                    st.session_state[size_key] = page_meta.page_size
+
+                    range_caption = (
+                        f"Showing {page_meta.start_display}–{page_meta.end_display} "
+                        f"of {page_meta.total_items} questions"
+                    )
+                    if page_meta.total_pages > 1:
+                        range_caption += f" · Page {page_meta.page}/{page_meta.total_pages}"
+                    st.caption(range_caption)
+
+                    for display_num, question in numbered_items:
                         is_selected = question["id"] == selected_question_id
                         btn_type = "primary" if is_selected else "secondary"
+                        btn_label = qs.format_numbered_question_title(
+                            display_num, question["title"]
+                        )
                         if st.button(
-                            question["title"],
+                            btn_label,
                             key=f"nav_question_{question['id']}",
                             type=btn_type,
                             use_container_width=True,
@@ -287,23 +342,70 @@ def _render_sidebar(groups: list[dict], selected_question_id: int | None) -> Non
                                 _select_cell(q_cells[0]["id"] if q_cells else None)
                                 st.rerun()
 
+                    # Compact per-group pagination controls (independent per group_id).
+                    size_idx = qs.SIDEBAR_PAGE_SIZE_OPTIONS.index(page_meta.page_size)
+                    st.selectbox(
+                        "Per page",
+                        options=list(qs.SIDEBAR_PAGE_SIZE_OPTIONS),
+                        index=size_idx,
+                        format_func=lambda opt: (
+                            "All questions"
+                            if opt == qs.SIDEBAR_PAGE_SIZE_ALL
+                            else f"{opt} per page"
+                        ),
+                        key=size_widget_key,
+                        label_visibility="collapsed",
+                        on_change=_on_sidebar_page_size_change,
+                        args=(gid, size_widget_key),
+                    )
+                    prev_col, next_col = st.columns(2)
+                    with prev_col:
+                        st.button(
+                            "Previous",
+                            key=f"sidebar_prev_{gid}",
+                            disabled=not page_meta.has_prev,
+                            use_container_width=True,
+                            on_click=_set_sidebar_group_page,
+                            args=(gid, page_meta.page - 1),
+                        )
+                    with next_col:
+                        st.button(
+                            "Next",
+                            key=f"sidebar_next_{gid}",
+                            disabled=not page_meta.has_next,
+                            use_container_width=True,
+                            on_click=_set_sidebar_group_page,
+                            args=(gid, page_meta.page + 1),
+                        )
+
                 # Subtle option to remove an empty group to keep sidebar tidy.
                 if not questions:
                     if st.button(
                         "Delete empty group",
-                        key=f"delete_group_{group['id']}",
+                        key=f"delete_group_{gid}",
                         type="tertiary",
                     ):
-                        qs.delete_group(group["id"])
+                        st.session_state.pop(f"sidebar_group_page_{gid}", None)
+                        st.session_state.pop(f"sidebar_group_page_size_{gid}", None)
+                        qs.delete_group(gid)
                         st.rerun()
 
 
-def _render_question_header(question: dict, groups: list[dict]) -> None:
+def _render_question_header(
+    question: dict,
+    groups: list[dict],
+    display_number: int | None = None,
+) -> None:
     st.markdown(f'<span class="group-pill">{question["group_title"]}</span>', unsafe_allow_html=True)
 
+    heading_text = (
+        qs.format_numbered_question_title(display_number, question["title"])
+        if display_number is not None
+        else question["title"]
+    )
     title_col, edit_col, del_col = st.columns([8, 1.2, 1.2], vertical_alignment="center")
     with title_col:
-        st.header(question["title"])
+        st.header(heading_text)
     with edit_col:
         if st.button("Edit", key="toggle_edit_question", use_container_width=True):
             st.session_state["editing_question"] = not st.session_state.get("editing_question", False)
@@ -707,6 +809,7 @@ def _render_workspace(
     question_id: int | None,
     selected_cell_id: int | None,
     groups: list[dict],
+    questions_by_group: dict[int, list[dict]],
 ) -> None:
     if question_id is None:
         cleanup_unmounted_editor_state(set())
@@ -746,7 +849,9 @@ def _render_workspace(
                 break
         return
 
-    _render_question_header(question, groups)
+    group_questions = questions_by_group.get(int(question["group_id"]), [])
+    display_number = qs.get_question_number_in_group(question["id"], group_questions)
+    _render_question_header(question, groups, display_number=display_number)
     st.divider()
 
     cleanup_unmounted_editor_state(cell_ids)
@@ -789,11 +894,14 @@ def main() -> None:
 
     selected_question_id, selected_cell_id = _restore_workspace_state()
     groups = qs.list_groups()
+    questions_by_group = qs.list_questions_by_group()
+
+    show_import = bool(st.session_state.get("show_import_workspace", False))
 
     # Determine if focused (maximized) single-cell mode is active for this question.
     maximized_cell_id = st.session_state.get("maximized_cell_id")
     is_focused = False
-    if selected_question_id is not None and maximized_cell_id is not None:
+    if not show_import and selected_question_id is not None and maximized_cell_id is not None:
         cell_ids = {c["id"] for c in qs.list_cells(selected_question_id)}
         if maximized_cell_id in cell_ids:
             is_focused = True
@@ -802,8 +910,25 @@ def main() -> None:
 
     _inject_minimal_styles(is_focused=is_focused)
     if not is_focused:
-        _render_sidebar(groups, selected_question_id)
-    _render_workspace(selected_question_id, selected_cell_id, groups)
+        _render_sidebar(groups, selected_question_id, questions_by_group)
+
+    if show_import:
+        cleanup_unmounted_editor_state(set())
+
+        def _exit_import() -> None:
+            st.session_state["show_import_workspace"] = False
+
+        def _open_imported_question(question_id: int, cell_id: int | None) -> None:
+            _select_question(question_id)
+            _select_cell(cell_id)
+
+        render_import_workspace(
+            groups=groups,
+            on_exit=_exit_import,
+            on_navigate_to_question=_open_imported_question,
+        )
+    else:
+        _render_workspace(selected_question_id, selected_cell_id, groups, questions_by_group)
 
 
 if __name__ == "__main__":
