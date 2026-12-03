@@ -1,14 +1,32 @@
 from __future__ import annotations
 
 import atexit
+import html
 
 import streamlit as st
 
 from components.code_editor import cleanup_unmounted_editor_state, render_code_editor
+from components.complexity_panel import render_complexity_panel
 from components.import_workspace import render_import_workspace
+from components.judge_panel import render_judge_panel
+from components.llm_settings import render_llm_settings_sidebar
+from components.problem_panel import render_problem_panel
 from components.prompt_dialog import open_prompt_dialog, prepare_prompt_dialog_state
 from database.db import init_db
 from services import question_service as qs
+from services.complexity_analysis_service import (
+    ComplexityValidationError,
+    analyze_code_complexity,
+)
+from services.judge_service import JudgeEligibilityError, evaluate_submission
+from services.llm.base_provider import LLMError
+from services.test_case_service import (
+    STATUS_GENERATED,
+    clear_submission_cell,
+    get_submission_cell_id,
+    get_visible_problem_details,
+    set_submission_cell,
+)
 from services.execution_service import (
     DEFAULT_MAX_OUTPUT_BYTES,
     DEFAULT_TIMEOUT_SECONDS,
@@ -85,6 +103,18 @@ def _inject_minimal_styles(is_focused: bool = False) -> None:
             margin-left: 0.5rem;
             vertical-align: middle;
         }}
+        .submission-cell-badge {{
+            display: inline-block;
+            padding: 0.1rem 0.5rem;
+            border-radius: 999px;
+            font-size: 0.75rem;
+            font-weight: 600;
+            background-color: rgba(137, 87, 229, 0.18);
+            color: #a371f7;
+            border: 1px solid rgba(163, 113, 247, 0.45);
+            margin-left: 0.45rem;
+            vertical-align: middle;
+        }}
         .group-pill {{
             display: inline-block;
             padding: 0.15rem 0.55rem;
@@ -144,6 +174,7 @@ def _select_question(question_id: int | None) -> None:
     st.session_state["selected_question_id"] = question_id
     st.session_state["editing_question"] = False
     st.session_state["confirm_delete_question"] = False
+    st.session_state["confirm_regenerate_problem"] = None
     st.session_state["maximized_cell_id"] = None
     st.session_state["show_import_workspace"] = False
     qs.set_last_question_id(question_id)
@@ -274,6 +305,9 @@ def _render_sidebar(
                 st.session_state["execution_timeout_seconds"] = float(new_timeout)
                 qs.set_execution_timeout_seconds(float(new_timeout))
             st.caption(f"Output limit: {DEFAULT_MAX_OUTPUT_BYTES // (1024 * 1024)} MB per run")
+
+        # --- LLM Settings ---
+        render_llm_settings_sidebar()
 
         st.divider()
         st.subheader("Question Groups")
@@ -485,10 +519,7 @@ def _render_question_header(
                 st.session_state["editing_question"] = False
                 st.rerun()
     else:
-        if question["description"]:
-            st.markdown(question["description"])
-        else:
-            st.caption("No description added yet. Click **Edit** to add problem details.")
+        render_problem_panel(question)
 
 
 def _derive_persisted_status(cell: dict) -> str:
@@ -604,15 +635,66 @@ def _render_code_cell(
 
     is_running = handle is not None and handle.is_running
     live_result = handle.snapshot() if handle is not None else None
+    is_submission = get_submission_cell_id(question_id) == cell_id
+    problem_details = get_visible_problem_details(question_id) if is_submission else None
+    can_judge = bool(
+        is_submission
+        and problem_details is not None
+        and problem_details.generation_status == STATUS_GENERATED
+        and problem_details.execution_format in ("function", "stdin_stdout")
+        and problem_details.hidden_test_case_count > 0
+    )
 
     if is_maximized:
-        # Ultra-clean focused view: cell label, Run/Stop, AI Help, Minimize, code editor, output.
-        label_col, run_col, ai_col, min_col = st.columns(
-            [6.0, 1.3, 1.4, 1.3],
-            vertical_alignment="center",
-        )
+        # Ultra-clean focused view: cell label, Submission toggle, Submit/Run Tests (if submission), Run/Stop, AI Help, Minimize.
+        if is_submission:
+            label_col, sub_col, judge_col, run_col, ai_col, min_col = st.columns(
+                [3.4, 1.6, 1.9, 1.0, 1.1, 1.0],
+                vertical_alignment="center",
+            )
+        else:
+            label_col, sub_col, run_col, ai_col, min_col = st.columns(
+                [4.5, 1.9, 1.1, 1.3, 1.2],
+                vertical_alignment="center",
+            )
+            judge_col = None
+
         with label_col:
-            st.markdown(f"**{cell_label}**")
+            sub_badge_html = (
+                '<span class="submission-cell-badge">Submission</span>' if is_submission else ""
+            )
+            st.markdown(f"**{html.escape(cell_label)}**{sub_badge_html}", unsafe_allow_html=True)
+        set_sub_clicked = False
+        unset_sub_clicked = False
+        with sub_col:
+            if is_submission:
+                unset_sub_clicked = st.button(
+                    "Unset Submission",
+                    key=f"unset_sub_cell_{cell_id}",
+                    use_container_width=True,
+                )
+            else:
+                set_sub_clicked = st.button(
+                    "Set Submission",
+                    key=f"set_sub_cell_{cell_id}",
+                    use_container_width=True,
+                )
+
+        submit_tests_clicked = False
+        if judge_col is not None:
+            with judge_col:
+                submit_tests_clicked = st.button(
+                    "Submit / Run Tests",
+                    key=f"submit_tests_cell_{cell_id}",
+                    type="primary",
+                    disabled=not can_judge,
+                    use_container_width=True,
+                    help=(
+                        "Evaluate this submission against hidden test cases."
+                        if can_judge
+                        else "Hidden test cases must be generated before submitting."
+                    ),
+                )
         with run_col:
             if is_running:
                 run_clicked = False
@@ -627,7 +709,7 @@ def _render_code_cell(
                 run_clicked = st.button(
                     "Run",
                     key=f"run_cell_{cell_id}",
-                    type="primary",
+                    type="secondary" if is_submission else "primary",
                     use_container_width=True,
                 )
         with ai_col:
@@ -651,6 +733,14 @@ def _render_code_cell(
         if current_code != cell["code"]:
             qs.update_cell_code(cell_id, current_code)
             _select_cell(cell_id)
+
+        if unset_sub_clicked:
+            clear_submission_cell(question_id)
+            st.rerun(scope="app")
+
+        if set_sub_clicked:
+            set_submission_cell(question_id, cell_id)
+            st.rerun(scope="app")
 
         if ai_help_clicked:
             _select_cell(cell_id)
@@ -686,20 +776,84 @@ def _render_code_cell(
                 _persist_execution_if_needed(cell_id, new_handle)
             st.rerun(scope="fragment")
 
+        if submit_tests_clicked:
+            _select_cell(cell_id)
+            if current_code != cell["code"]:
+                qs.update_cell_code(cell_id, current_code)
+            try:
+                with st.spinner("Running hidden test cases..."):
+                    evaluate_submission(
+                        question_id=question_id,
+                        cell_id=cell_id,
+                        code=current_code,
+                        timeout_seconds=timeout_seconds,
+                        max_output_bytes=DEFAULT_MAX_OUTPUT_BYTES,
+                    )
+                st.rerun(scope="fragment")
+            except JudgeEligibilityError as exc:
+                st.error(str(exc))
+
+        comp_col, _ = st.columns([2.4, 7.6], vertical_alignment="center")
+        with comp_col:
+            analyze_complexity_clicked = st.button(
+                "Analyze Complexity",
+                key=f"analyze_complexity_cell_{cell_id}",
+                use_container_width=True,
+                help="On-demand AI-assisted static time & space complexity analysis of this cell's code.",
+            )
+
+        if analyze_complexity_clicked:
+            _select_cell(cell_id)
+            if current_code != cell["code"]:
+                qs.update_cell_code(cell_id, current_code)
+            try:
+                with st.spinner("Analyzing time and space complexity..."):
+                    analyze_code_complexity(
+                        question_id=question_id,
+                        cell_id=cell_id,
+                        code=current_code,
+                    )
+                st.rerun(scope="fragment")
+            except (LLMError, ComplexityValidationError, ValueError) as exc:
+                st.error(str(exc))
+
         if is_running:
             _render_running_monitor(cell_id=cell_id, timeout_seconds=timeout_seconds)
         else:
             _render_output_panel(cell, live_result=live_result, show_meta=True)
+
+        if is_submission:
+            render_judge_panel(question_id, cell_id, current_code)
+
+        render_complexity_panel(question_id, cell_id, current_code)
         return
 
     with st.container(border=True):
-        title_col, select_col, max_col, run_col, ai_col, del_col = st.columns(
-            [4.0, 1.1, 1.3, 1.0, 1.3, 1.1],
+        title_col, sub_col, select_col, max_col, run_col, ai_col, del_col = st.columns(
+            [3.0, 1.6, 1.0, 1.2, 1.0, 1.2, 1.0],
             vertical_alignment="center",
         )
         with title_col:
             badge_html = '<span class="active-cell-badge">Selected</span>' if is_active else ""
-            st.markdown(f"**{cell_label}**{badge_html}", unsafe_allow_html=True)
+            sub_badge_html = (
+                '<span class="submission-cell-badge">Submission</span>' if is_submission else ""
+            )
+            st.markdown(f"**{html.escape(cell_label)}**{badge_html}{sub_badge_html}", unsafe_allow_html=True)
+        set_sub_clicked = False
+        unset_sub_clicked = False
+        with sub_col:
+            if is_submission:
+                unset_sub_clicked = st.button(
+                    "Unset Submission",
+                    key=f"unset_sub_cell_{cell_id}",
+                    use_container_width=True,
+                )
+            else:
+                set_sub_clicked = st.button(
+                    "Set Submission",
+                    key=f"set_sub_cell_{cell_id}",
+                    use_container_width=True,
+                )
         with select_col:
             if not is_active:
                 if st.button("Select", key=f"select_cell_{cell_id}", use_container_width=True):
@@ -755,6 +909,14 @@ def _render_code_cell(
             qs.update_cell_code(cell_id, current_code)
             _select_cell(cell_id)
 
+        if unset_sub_clicked:
+            clear_submission_cell(question_id)
+            st.rerun(scope="app")
+
+        if set_sub_clicked:
+            set_submission_cell(question_id, cell_id)
+            st.rerun(scope="app")
+
         if ai_help_clicked:
             _select_cell(cell_id)
             question = qs.get_question(question_id)
@@ -799,10 +961,88 @@ def _render_code_cell(
                 _persist_execution_if_needed(cell_id, new_handle)
             st.rerun(scope="fragment")
 
+        submit_tests_clicked = False
+        if is_submission:
+            sub_action_col, comp_action_col, sub_hint_col = st.columns(
+                [2.2, 2.2, 5.6],
+                vertical_alignment="center",
+            )
+            with sub_action_col:
+                submit_tests_clicked = st.button(
+                    "Submit / Run Tests",
+                    key=f"submit_tests_cell_{cell_id}",
+                    type="primary",
+                    disabled=not can_judge,
+                    use_container_width=True,
+                )
+            with comp_action_col:
+                analyze_complexity_clicked = st.button(
+                    "Analyze Complexity",
+                    key=f"analyze_complexity_cell_{cell_id}",
+                    use_container_width=True,
+                    help="On-demand AI-assisted static time & space complexity analysis of this cell's code.",
+                )
+            with sub_hint_col:
+                if can_judge and problem_details is not None:
+                    st.caption(
+                        f"Runs {problem_details.hidden_test_case_count} hidden test cases in isolated subprocesses. "
+                        "Use **Run** above for normal print-debugging."
+                    )
+                else:
+                    st.caption(
+                        "Hidden test cases are not ready for automated judging on this question yet."
+                    )
+        else:
+            comp_action_col, _ = st.columns([2.2, 7.8], vertical_alignment="center")
+            with comp_action_col:
+                analyze_complexity_clicked = st.button(
+                    "Analyze Complexity",
+                    key=f"analyze_complexity_cell_{cell_id}",
+                    use_container_width=True,
+                    help="On-demand AI-assisted static time & space complexity analysis of this cell's code.",
+                )
+
+        if submit_tests_clicked:
+            _select_cell(cell_id)
+            if current_code != cell["code"]:
+                qs.update_cell_code(cell_id, current_code)
+            try:
+                with st.spinner("Running hidden test cases..."):
+                    evaluate_submission(
+                        question_id=question_id,
+                        cell_id=cell_id,
+                        code=current_code,
+                        timeout_seconds=timeout_seconds,
+                        max_output_bytes=DEFAULT_MAX_OUTPUT_BYTES,
+                    )
+                st.rerun(scope="fragment")
+            except JudgeEligibilityError as exc:
+                st.error(str(exc))
+
+        if analyze_complexity_clicked:
+            _select_cell(cell_id)
+            if current_code != cell["code"]:
+                qs.update_cell_code(cell_id, current_code)
+            try:
+                with st.spinner("Analyzing time and space complexity..."):
+                    analyze_code_complexity(
+                        question_id=question_id,
+                        cell_id=cell_id,
+                        code=current_code,
+                    )
+                st.rerun(scope="fragment")
+            except (LLMError, ComplexityValidationError, ValueError) as exc:
+                st.error(str(exc))
+
         if is_running:
             _render_running_monitor(cell_id=cell_id, timeout_seconds=timeout_seconds)
         else:
             _render_output_panel(cell, live_result=live_result, show_meta=True)
+
+        if is_submission:
+            render_judge_panel(question_id, cell_id, current_code)
+
+        render_complexity_panel(question_id, cell_id, current_code)
 
 
 def _render_workspace(
@@ -869,6 +1109,19 @@ def _render_workspace(
             new_cell_id = qs.create_cell(question_id)
             _select_cell(new_cell_id)
             st.rerun()
+
+    submission_cell_id = get_submission_cell_id(question_id)
+    if cells:
+        if submission_cell_id is None:
+            st.caption(
+                "Automated judging is not enabled yet — click **Set Submission** on a code cell to designate your final solution."
+            )
+        else:
+            sub_label = next(
+                (c["title"] or f"Cell {i}" for i, c in enumerate(cells, start=1) if c["id"] == submission_cell_id),
+                f"Cell {submission_cell_id}",
+            )
+            st.caption(f"Designated submission cell: **{sub_label}**")
 
     if not cells:
         st.caption("No code cells yet. Click **+ Add Code Cell** to start coding.")

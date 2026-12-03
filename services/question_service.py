@@ -11,6 +11,8 @@ from database.db import db_session
 STATE_LAST_QUESTION_ID = "last_question_id"
 STATE_LAST_CELL_ID = "last_cell_id"
 STATE_EXECUTION_TIMEOUT_SECONDS = "execution_timeout_seconds"
+STATE_LLM_PROVIDER = "llm_provider"
+STATE_LLM_MODEL = "llm_model"
 
 SIDEBAR_PAGE_SIZE_ALL = "All"
 SIDEBAR_PAGE_SIZE_OPTIONS: tuple[int | str, ...] = (5, 10, 15, 20, SIDEBAR_PAGE_SIZE_ALL)
@@ -452,6 +454,66 @@ def set_execution_timeout_seconds(
             STATE_EXECUTION_TIMEOUT_SECONDS,
             str(float(timeout_seconds)),
         )
+
+
+def get_llm_settings(db_path: Path | str | None = None) -> tuple[str, str]:
+    """Return persisted (provider_name, model_name), falling back to registry defaults."""
+    from services.llm.base_provider import LLMConfigurationError
+    from services.llm.model_registry import (
+        get_default_provider_and_model,
+        get_provider_spec,
+        is_valid_provider,
+        validate_model_for_provider,
+    )
+
+    default_provider, default_model = get_default_provider_and_model()
+    with db_session(db_path) as conn:
+        saved_provider = _get_app_state_in_conn(conn, STATE_LLM_PROVIDER)
+        saved_model = _get_app_state_in_conn(conn, STATE_LLM_MODEL)
+
+    provider = (
+        saved_provider.strip().lower()
+        if saved_provider and is_valid_provider(saved_provider)
+        else default_provider
+    )
+    spec = get_provider_spec(provider)
+
+    if saved_model and saved_model.strip():
+        try:
+            validated_model = validate_model_for_provider(
+                provider,
+                saved_model.strip(),
+                allow_custom=True,
+            )
+            return provider, validated_model
+        except LLMConfigurationError:
+            pass
+
+    fallback_model = default_model if provider == default_provider else spec.default_model
+    return provider, fallback_model
+
+
+def set_llm_settings(
+    provider_name: str,
+    model_name: str,
+    db_path: Path | str | None = None,
+) -> tuple[str, str]:
+    """Validate and persist (provider_name, model_name) in SQLite app_state."""
+    from services.llm.model_registry import (
+        get_provider_spec,
+        validate_model_for_provider,
+    )
+
+    spec = get_provider_spec(provider_name)
+    validated_model = validate_model_for_provider(
+        spec.name,
+        model_name,
+        allow_custom=True,
+    )
+    with db_session(db_path) as conn:
+        _set_app_state_in_conn(conn, STATE_LLM_PROVIDER, spec.name)
+        _set_app_state_in_conn(conn, STATE_LLM_MODEL, validated_model)
+    return spec.name, validated_model
 
 
 # ---------------------------------------------------------------------------

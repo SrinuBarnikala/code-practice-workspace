@@ -11,6 +11,10 @@ data/
 *.db-shm
 *.db-wal
 
+# Local environment secrets
+.env
+.env.*
+
 # Editors & OS
 .vscode/
 .idea/
